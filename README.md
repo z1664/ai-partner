@@ -38,16 +38,6 @@ pip install -r requirements.txt
 3,启动项目
 streamlit run main.py
 
-迭代计划（Roadmap）
- 
-- 接入 RAG：向量库 + BM25 混合检索，支持私有文档知识库问答
-
-- 实现 Agent 工具调用能力
-
-- 存储迁移至 SQLite，替代本地 JSON 文件
-
-- 增加日志、异常捕获、参数可调面板
-
 
 ## 三、requirements.txt（配套，直接复制）
 根目录新建 `requirements.txt`
@@ -55,3 +45,13 @@ streamlit run main.py
 streamlit
 python-dotenv
 requests
+
+
+迭代计划
+- 接入 RAG：向量库 + BM25 混合检索，支持私有文档知识库问答
+
+- 实现 Agent 工具调用能力
+
+- 存储迁移至 SQLite，替代本地 JSON 文件
+
+- 增加日志、异常捕获、参数可调面板

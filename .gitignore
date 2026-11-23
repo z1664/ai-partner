@@ -16,3 +16,5 @@ _pycache__
 #IDE
 .vscode
 .idea
+*.log
+logs/

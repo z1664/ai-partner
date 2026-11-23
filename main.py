@@ -1,21 +1,20 @@
 import streamlit as st
-import os
 from dotenv import load_dotenv
 load_dotenv()
 from datetime import datetime
+from openai import APIConnectionError, APIError, APITimeoutError
+import zhipuai
 
-from config import SESSION_DATA_DIR
 from src.session_manager import process_session_context
 from src.session_store import list_all_session_ids,save_file,load_file,delete_file
-from src.llm_client import get_llm_client
+from src.llm_client import chat_call,stream_chat
 from src.ui import render_chat
+from src.logger import logger
 
-#dotenv.
 
 st.title("AI partner")
 st.logo("assets/2.jpg") 
 def make_new_sid():#生成会话标识
-
     return datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
 
 #初始化聊天信息---------------------
@@ -36,9 +35,14 @@ def init_state():
     #
     if "summary" not in st.session_state:
         st.session_state.summary = ""
+
+    if "uploader_key" not in st.session_state:
+        st.session_state.uploader_key = "upload_0"
+
+    if "uploaded_file_md5" not in st.session_state:
+        #{md5值：文件名}
+        st.session_state.uploaded_file_md5 = {}
 init_state()
-
-
 
 #胶水----------------------------------------------
 def save_session_data():
@@ -74,19 +78,7 @@ def delete_session(sid:str):
         st.session_state.summary = ""
         st.session_state.datetime_id = make_new_sid()
 
-#LLM调用------------------------------------
-def chat_call(messages,nick,nature):
-           system_prompt ="你叫%s,你是一个%s的朋友"%(nick,nature)
-           req_messages = [ {"role": "system", "content": system_prompt }]+messages
-           client = get_llm_client()
-           resp = client.chat.completions.create(
-            model="deepseek-flash",
-            messages=req_messages,
-            temperature=0.2,
-           )
-           return resp.choices[0].message.content.strip()
-           
-
+ 
 #主入口---------------------
 def main():
     st.set_page_config(
@@ -132,7 +124,40 @@ with st.sidebar:
             if st.button("",width="stretch",icon="❌️",key=f"delete_{session_id}"):
                 delete_session(session_id)
                 st.rerun()
-    #分割线
+   
+with st.sidebar:
+    st.subheader("📚️RAG知识库")
+    
+    chunk_size = st.slider("分块大小",min_value=200,max_value=1000,value=500,step=100)
+    overlap = st.slider("重叠长度",min_value=20,max_value=200,value=100,step=10)
+    uploaded_file = st.file_uploader("上传文档",
+                                     type=["txt","pdf"],
+                                     key=st.session_state.uploader_key
+    )
+    if uploaded_file: 
+        from src.RAG.rag_chain import upload_and_index
+        if st.button("上传并入库"):
+            logger.info(f"开始上传文件：{uploaded_file.name}")
+            with st.spinner("正在处理..."):
+                try:
+                    chunk_cnt = upload_and_index(uploaded_file,chunk_size,overlap)
+                    st.success(f"入库成功")
+                    logger.info(f"入库完成，共分块{chunk_cnt}个")
+                except Exception as e:
+                    st.error(str(e))
+    st.info("""
+    ⚠️PDF注意：仅【文字版PDF】可用；扫描件、图片型PDF无法解析内容
+    ❌不支持：Word、Excel、图片、压缩包
+         """)
+    if st.button("清空知识库"):
+        from src.RAG.vector_store import clear_index
+        clear_index()
+        import uuid
+        st.session_state.uploader_key = f"upload_{uuid.uuid4()}"
+        st.session_state.uploaded_file_md5.clear()
+        st.warning("知识库已清空")
+        st.rerun()
+#分割线
     st.divider()
     st.subheader("角色设定")
     nick_name = st.text_input("昵称",placeholder="请输入partner的昵称",value=st.session_state.nick_name)
@@ -147,92 +172,72 @@ with st.sidebar:
 render_chat(st.session_state.messages,st.session_state.summary)
 user_input = st.chat_input("请输入.....",key="user_input")
 if user_input:
+    logger.info(f"用户提问：{user_input}")
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.write(user_input)
     with st.chat_message("assistant"),st.spinner("思考中..."):
-        reply = chat_call(st.session_state.messages,st.session_state.nick_name,st.session_state.nature)
-        st.write(reply)
-        st.session_state.messages.append({"role": "assistant", "content": reply})
+        from src.RAG.rag_chain import get_rag_context
+        
+        #把检索到的文档拼成参考上下文
+        rag_context =""
+        placeholder =  st.empty() 
+        
+        full_reply = ""
+        try: 
+            retrieved_docs = get_rag_context(user_input,top_k=3)
+            logger.info(f"检索到{len(retrieved_docs)}条分片")
+            if retrieved_docs:
+                rag_context = "[参考资料]:\n" + "\n".join(retrieved_docs)+"\n\n"
+            for token in stream_chat(
+                st.session_state.messages,
+                st.session_state.nick_name,
+                st.session_state.nature,
+                rag_context=rag_context
+            ):
+                if token is None:
+                    continue
+                full_reply += token
+                placeholder.markdown(full_reply)
+
+        # 智谱向量接口网络异常
+        except zhipuai.APIConnectionError as e:
+            logger.error(f"向量接口网络连接失败：{str(e)}")
+            st.error("网络连接失败：无法访问向量接口，知识库检索暂时失效，已切换纯对话模式")
+            full_reply = "【提示：当前无网络，无法读取知识库，我将不依赖文档直接回答】"
+        # 智谱向量超时
+        except zhipuai.APITimeoutError as e:
+            logger.error(f"向量接口网络超时：{str(e)}")
+            st.error("请求超时：向量接口响应缓慢")
+            full_reply = "【提示：向量接口请求超时，知识库检索失败】"
+        # 智谱返回状态错误（比如key错误、额度用完）
+        except zhipuai.APIStatusError as e:
+            logger.error(f"向量接口返回错误：{str(e)}")
+            st.error(f"向量接口返回错误：{str(e)}")
+            full_reply = "【提示：知识库检索失败】"
+        # LLM的openai兼容接口异常
+        except APIConnectionError as e:
+            logger.error(f"模型接口网络连接失败：{str(e)}")
+            st.error("网络连接失败：无法访问大模型接口")
+            full_reply = "【提示：当前无网络，无法调用模型】"
+        except APITimeoutError as e:
+            logger.error(f"模型接口网络超时：{str(e)}")
+            st.error("请求超时：大模型接口响应缓慢")
+            full_reply = "【提示：模型请求超时】"
+        except APIError as e:
+            logger.error(f"模型接口异常：{str(e)}")
+            st.error(f"模型接口异常：{str(e)}")
+            full_reply = "【提示：模型调用失败】"
+        except Exception as e:
+            logger.error(f"未知异常：{str(e)}")
+            st.error(f"未知异常：{str(e)}")
+            full_reply = "【提示：知识库检索失败】"
+        st.session_state.messages.append({"role": "assistant", "content": full_reply})
         new_msg,new_sum = process_session_context(st.session_state.messages,st.session_state.summary)
         st.session_state.messages = new_msg
         st.session_state.summary = new_sum
         save_session_data()
-        st.rerun()
+       # st.rerun()
 
 if __name__ == "__main__":
     main()
-
-# #页面配置
-
-
-
-
-
-# #大标题
-# st.title("AI_partner")
-# st.logo("assets/2.jpg")
-
-
-
-
-
-# #展示聊天信息
-# st.text(f"会话名称：{st.session_state.datetime_id}")
-# for message in st.session_state.messages:
-#     st.chat_message(message["role"]).write(message["content"])
-
-
-# client = OpenAI(
-#     api_key=os.environ.get('DEEPSEEK_API_KEY'),
-#     base_url="https://api.deepseek.com")
-
-
-
-
-
-# promt=st.chat_input("请输入你的问题")
-
-# if promt:#字符串会自动转化布尔值
-#     st.chat_message("user").write(promt)
-#     print("---------->调用AI大模型,提示词:",promt)
-
-#     #保存用户提示词
-#     st.session_state.messages.append({"role": "user", "content": promt})
-
-#     #调用大模型
-#     print([
-#         {"role": "system", "content":system_prompt },
-#         *st.session_state.messages
-#     ])
-#     #与ai大模型进行交互（）
-#     response = client.chat.completions.create(
-#         model="deepseek-flash",
-#         messages=[
-#             {"role": "system", "content":system_prompt % (st.session_state.nick_name,st.session_state.nature) },
-#             #{"role": "user", "content": promt},
-#             *st.session_state.messages
-#         ],
-#         stream=True,#是否流式输出
-#         reasoning_effort="high",
-#         extra_body={"thinking": {"type": "enabled"}}
-#     )
-#     #输出大模型返回的结果（非流式输出）
-#     # print("----------->大模型返回的结果:",response.choices[0].message.content)
-#     # st.chat_message("assistant").write(response.choices[0].message.content)
-    
-
-#     #流式输出
-#     response_message =st.empty()#创建一个空的组件，用于展示模型返回的结果
-#     full_response = ""
-#     for chunk in response:
-#         if chunk.choices[0].delta.content is not None:
-#             content = chunk.choices[0].delta.content
-#             full_response += content
-#             response_message.chat_message("assistant").write(full_response)
-
-    
-
-#     #保存大模型返回的结果
-#     st.session_state.messages.append({"role": "assistant", "content": full_response})
-#     save_session_data()
