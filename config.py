@@ -17,3 +17,5 @@ CHAT_TEMPERATURE = 0.7     #聊天温度
 STREAM = True #是否流式返回
 TIMEOUT = 60  #请求超时时间
 MAX_RETRY = 3 #最大重试次数
+#RAG 索引落盘目录
+RAG_INDEX_DIR = os.path.join(os.path.dirname(__file__),"src","RAG","rag_index")

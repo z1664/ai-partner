@@ -12,6 +12,6 @@ def process_session_context(messages:list[dict],current_summary:str):  #接受�
     to_summarize = messages[:-KEEP_RECENT_ROUNDS]
     if not to_summarize:
         return messages,current_summary
-    new_summary = summarizxer_history(to_summarize)
+    new_summary = summarizxer_history(to_summarize,current_summary)
     return keep,new_summary
 

@@ -2,12 +2,10 @@ import streamlit as st
 from dotenv import load_dotenv
 load_dotenv()
 from datetime import datetime
-from openai import APIConnectionError, APIError, APITimeoutError
-import zhipuai
 
+from src import api_client
 from src.session_manager import process_session_context
 from src.session_store import list_all_session_ids,save_file,load_file,delete_file
-from src.llm_client import chat_call,stream_chat
 from src.ui import render_chat
 from src.logger import logger
 
@@ -135,28 +133,39 @@ with st.sidebar:
                                      key=st.session_state.uploader_key
     )
     if uploaded_file: 
-        from src.RAG.rag_chain import upload_and_index
         if st.button("上传并入库"):
             logger.info(f"开始上传文件：{uploaded_file.name}")
             with st.spinner("正在处理..."):
-                try:
-                    chunk_cnt = upload_and_index(uploaded_file,chunk_size,overlap)
-                    st.success(f"入库成功")
-                    logger.info(f"入库完成，共分块{chunk_cnt}个")
-                except Exception as e:
-                    st.error(str(e))
+                result = api_client.upload_file(
+                    uploaded_file.name,
+                    uploaded_file.getvalue(),
+                    chunk_size,
+                    overlap,
+                )
+                if result.get("code") == 0:
+                    d = result["data"]
+                    st.success(f"上传成功，本次{d['chunk_count']}块,当前共{d['total_chunks']}块")
+                    logger.info(f"上传成功，共{d['chunk_count']}块")
+                elif result.get("code") == 40901:
+                    st.warning(result["msg"])
+                else:
+                    st.error(result.get("msg","上传失败"))
+                    logger.error(f"上传失败：{result.get('msg','上传失败')}")
     st.info("""
-    ⚠️PDF注意：仅【文字版PDF】可用；扫描件、图片型PDF无法解析内容
+    ⚠️PDF注意：仅【文字版PDF】可用.扫描件、图片型PDF无法解析内容
     ❌不支持：Word、Excel、图片、压缩包
          """)
     if st.button("清空知识库"):
-        from src.RAG.vector_store import clear_index
-        clear_index()
-        import uuid
-        st.session_state.uploader_key = f"upload_{uuid.uuid4()}"
-        st.session_state.uploaded_file_md5.clear()
-        st.warning("知识库已清空")
-        st.rerun()
+        result = api_client.clear_kb()
+        if result.get("code") == 0:
+            import uuid
+            st.session_state.uploader_key = f"upload_{uuid.uuid4()}"
+            st.session_state.uploaded_file_md5.clear()
+            st.warning("知识库已清空")
+            st.rerun()
+        else:
+            st.error(result.get("msg","清空知识库失败"))
+            logger.error(f"清空知识库失败：{result.get('msg','清空知识库失败')}")
 #分割线
     st.divider()
     st.subheader("角色设定")
@@ -173,71 +182,39 @@ render_chat(st.session_state.messages,st.session_state.summary)
 user_input = st.chat_input("请输入.....",key="user_input")
 if user_input:
     logger.info(f"用户提问：{user_input}")
-    st.session_state.messages.append({"role": "user", "content": user_input})
+
     with st.chat_message("user"):
         st.write(user_input)
-    with st.chat_message("assistant"),st.spinner("思考中..."):
-        from src.RAG.rag_chain import get_rag_context
-        
-        #把检索到的文档拼成参考上下文
-        rag_context =""
-        placeholder =  st.empty() 
-        
-        full_reply = ""
-        try: 
-            retrieved_docs = get_rag_context(user_input,top_k=3)
-            logger.info(f"检索到{len(retrieved_docs)}条分片")
-            if retrieved_docs:
-                rag_context = "[参考资料]:\n" + "\n".join(retrieved_docs)+"\n\n"
-            for token in stream_chat(
-                st.session_state.messages,
-                st.session_state.nick_name,
-                st.session_state.nature,
-                rag_context=rag_context
-            ):
-                if token is None:
-                    continue
-                full_reply += token
-                placeholder.markdown(full_reply)
 
-        # 智谱向量接口网络异常
-        except zhipuai.APIConnectionError as e:
-            logger.error(f"向量接口网络连接失败：{str(e)}")
-            st.error("网络连接失败：无法访问向量接口，知识库检索暂时失效，已切换纯对话模式")
-            full_reply = "【提示：当前无网络，无法读取知识库，我将不依赖文档直接回答】"
-        # 智谱向量超时
-        except zhipuai.APITimeoutError as e:
-            logger.error(f"向量接口网络超时：{str(e)}")
-            st.error("请求超时：向量接口响应缓慢")
-            full_reply = "【提示：向量接口请求超时，知识库检索失败】"
-        # 智谱返回状态错误（比如key错误、额度用完）
-        except zhipuai.APIStatusError as e:
-            logger.error(f"向量接口返回错误：{str(e)}")
-            st.error(f"向量接口返回错误：{str(e)}")
-            full_reply = "【提示：知识库检索失败】"
-        # LLM的openai兼容接口异常
-        except APIConnectionError as e:
-            logger.error(f"模型接口网络连接失败：{str(e)}")
-            st.error("网络连接失败：无法访问大模型接口")
-            full_reply = "【提示：当前无网络，无法调用模型】"
-        except APITimeoutError as e:
-            logger.error(f"模型接口网络超时：{str(e)}")
-            st.error("请求超时：大模型接口响应缓慢")
-            full_reply = "【提示：模型请求超时】"
-        except APIError as e:
-            logger.error(f"模型接口异常：{str(e)}")
-            st.error(f"模型接口异常：{str(e)}")
-            full_reply = "【提示：模型调用失败】"
-        except Exception as e:
-            logger.error(f"未知异常：{str(e)}")
-            st.error(f"未知异常：{str(e)}")
-            full_reply = "【提示：知识库检索失败】"
+    with st.chat_message("assistant"),st.spinner("思考中..."):
+        placeholder = st.empty() 
+        full_reply = ""
+        history = list(st.session_state.messages)
+
+        for event,data in api_client.chat_stream(
+            user_query=user_input,
+            messages=history,
+            nick_name=st.session_state.nick_name,
+            nature=st.session_state.nature,
+            summary=st.session_state.summary,
+        ):
+            if event == "token":
+                full_reply+=data["text"]
+                placeholder.markdown(full_reply)
+            elif event == "warning":
+                st.warning(data["msg"])
+            elif event == "error":
+                st.error(data["msg"])
+                if not full_reply:
+                    full_reply = f"【提示：{data['msg']}】"
+                break
+        #结束，一次性写入两条
+        st.session_state.messages.append({"role": "user", "content": user_input})
         st.session_state.messages.append({"role": "assistant", "content": full_reply})
         new_msg,new_sum = process_session_context(st.session_state.messages,st.session_state.summary)
         st.session_state.messages = new_msg
         st.session_state.summary = new_sum
         save_session_data()
-       # st.rerun()
 
 if __name__ == "__main__":
     main()

@@ -1,5 +1,5 @@
 #组装检索链路，防幻觉Prompt模板，对外统一入口
-import streamlit as st
+#import streamlit as st
 
 from src.logger import logger
 
@@ -8,24 +8,36 @@ from .splitter import split_document
 from .embedding import get_embedding_batch,get_embedding
 from .vector_store import add_vectors,search_vector,clear_index
 import hashlib
-#
+
+
+
+class DuplicateFileError(Exception):
+    """自定义异常类，用于表示文件重复上传的错误"""
+    pass
+
 def get_file_md5(file_bytes:bytes)->str:
     # 计算文件md5指纹
     md5 = hashlib.md5()
     md5.update(file_bytes)
     return md5.hexdigest()
 
-def upload_and_index(uploaded_file,chunk_size=500,chunk_overlap=100):
-    """上传文件，分块，向量化，faiss入库"""
+def upload_and_index(uploaded_file,chunk_size=500,chunk_overlap=100,uploaded_md5=None):
+    """上传文件，分块，向量化，faiss入库
+       uploaded_md5: 去重表{MD5:文件名}，用于防止重复上传
+    """
+
+    if uploaded_md5 is None:
+        uploaded_md5 = {}
+
     #读取文件全部字节
     file_bytes = uploaded_file.read()
     #计算文件md5
     file_md5 = get_file_md5(file_bytes)
     file_name = uploaded_file.name
     #
-    if file_md5 in st.session_state.uploaded_file_md5:
-        existed_name = st.session_state.uploaded_file_md5[file_md5]
-        raise Exception(f"文件已上传过，请勿重复上传-{existed_name}")
+    if file_md5 in uploaded_md5:
+        existed_name = uploaded_md5[file_md5]
+        raise DuplicateFileError(f"文件已上传过，请勿重复上传-{existed_name}")
     uploaded_file.seek(0)
 
     try:
@@ -43,7 +55,7 @@ def upload_and_index(uploaded_file,chunk_size=500,chunk_overlap=100):
         vecs = get_embedding_batch(chunk_texts)
         # 4. 入库
         add_vectors(vecs,chunk_dicts)
-        st.session_state.uploaded_file_md5[file_md5] = file_name
+        uploaded_md5[file_md5] = file_name
         logger.info(f"文件{file_name}md5={file_md5}已加入上传记录")
         return len(chunk_dicts)
     except Exception as e:
